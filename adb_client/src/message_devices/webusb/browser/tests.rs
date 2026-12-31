@@ -6,13 +6,16 @@ use wasm_bindgen_test::*;
 export function fakeDevice(mode) {
   const records = [];
   let releaseClaim;
-  const adb = {alternateSetting:3, interfaceClass:255, interfaceSubclass:66, interfaceProtocol:1,
+  const altSetting = mode === 'default-alt' ? 0 : 3;
+  const adb = {alternateSetting:altSetting, interfaceClass:255, interfaceSubclass:66, interfaceProtocol:1,
     endpoints:[{endpointNumber:5,direction:'in',type:'bulk',packetSize:64},
                {endpointNumber:7,direction:'out',type:'bulk',packetSize:64}]};
   const fastboot = {...adb, interfaceProtocol:3};
+  const adbIface = {interfaceNumber:1, alternates:[adb]};
+  if (mode === 'default-alt') adbIface.alternate = adb;
   const configuration = {configurationValue:2, interfaces:[
-    {interfaceNumber:0,alternates:[fastboot]}, {interfaceNumber:1,alternates:[adb]}]};
-  return {opened:mode==='opened', configuration:null, configurations:[configuration], records,
+    {interfaceNumber:0,alternates:[fastboot]}, adbIface]};
+  return {opened:mode==='opened', configuration:mode==='default-alt'?configuration:null, configurations:[configuration], records,
     async open() { records.push('open'); this.opened=true; },
     async selectConfiguration(value) { records.push('config:'+value); this.configuration=configuration; },
     async claimInterface(value) {
@@ -62,6 +65,14 @@ async fn discovers_adb_not_fastboot_copies_dataview_offset_and_sends_zlp() {
         calls(device.as_ref()),
         "open,config:2,claim:1,alternate:1:3,read:5:16,write:7:64,write:7:0,close"
     );
+}
+
+#[wasm_bindgen_test(async)]
+async fn skips_redundant_select_configuration_and_select_alternate_interface() {
+    let device: UsbDevice = fake_device("default-alt").unchecked_into();
+    let mut transport = WebUSBTransport::open(device.clone()).await.unwrap();
+    transport.close().await.unwrap();
+    assert_eq!(calls(device.as_ref()), "open,claim:1,close");
 }
 
 #[wasm_bindgen_test(async)]
