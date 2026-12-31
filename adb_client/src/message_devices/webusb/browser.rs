@@ -172,6 +172,21 @@ fn endpoints(configuration: &UsbConfiguration) -> Option<Endpoints> {
     None
 }
 
+fn current_alternate(device: &UsbDevice, interface_number: u8) -> Option<u8> {
+    let configuration = device.configuration()?;
+    for interface in configuration.interfaces().iter() {
+        let interface: UsbInterface = interface.unchecked_into();
+        if interface.interface_number() == interface_number {
+            let alternate = interface.alternate();
+            if !alternate.is_undefined() && !alternate.is_null() {
+                return Some(alternate.alternate_setting());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 struct WebUSBTransport {
     device: UsbDevice,
@@ -216,10 +231,12 @@ impl WebUSBTransport {
         }
         let promise = this.device.claim_interface(selected.interface);
         this.setup(promise).await?;
-        let promise = this
-            .device
-            .select_alternate_interface(selected.interface, selected.alternate);
-        this.setup(promise).await?;
+        if current_alternate(&this.device, selected.interface) != Some(selected.alternate) {
+            let promise = this
+                .device
+                .select_alternate_interface(selected.interface, selected.alternate);
+            this.setup(promise).await?;
+        }
         Ok(this)
     }
 
