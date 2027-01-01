@@ -11,7 +11,9 @@ use crate::{BinaryDecodable, Result, RustADBError};
 // Negotiate the original, checksummed protocol, including one WRTE per OKAY.
 // Do not advertise shell_v2 or delayed_ack until implemented here.
 const VERSION: u32 = 0x0100_0000;
+const VERSION_SKIP_CHECKSUM: u32 = 0x0100_0001;
 const MAX_PAYLOAD: usize = 64 * 1024;
+const MAX_STALE: usize = 32;
 
 pub(super) fn invalid(message: &str) -> RustADBError {
     RustADBError::ADBRequestFailed(message.into())
@@ -26,6 +28,7 @@ pub(super) trait Transport {
 pub(super) struct Connection<T> {
     pub(super) transport: T,
     max_payload: usize,
+    peer_version: u32,
     next_id: u32,
     usable: bool,
 }
@@ -35,6 +38,7 @@ impl<T: Transport> Connection<T> {
         let mut this = Self {
             transport,
             max_payload: MAX_PAYLOAD,
+            peer_version: VERSION,
             next_id: 0,
             usable: false,
         };
@@ -47,15 +51,19 @@ impl<T: Transport> Connection<T> {
         .await?;
         let mut signed = false;
         let mut offered = false;
+        let mut stale = 0;
         loop {
             let message = this.receive().await?;
             match message.header().command() {
                 Command::Cnxn => {
-                    if message.header().arg0() != VERSION || message.header().arg1() == 0 {
+                    // Android 9+ adbd advertises A_VERSION_SKIP_CHECKSUM (0x0100_0001)
+                    // in its CNXN response even when the host negotiates 0x0100_0000.
+                    if message.header().arg0() < VERSION || message.header().arg1() == 0 {
                         return Err(invalid(
                             "Unsupported ADB connection version or payload limit",
                         ));
                     }
+                    this.peer_version = message.header().arg0();
                     this.max_payload = MAX_PAYLOAD.min(message.header().arg1() as usize);
                     this.usable = true;
                     return Ok(this);
@@ -77,6 +85,10 @@ impl<T: Transport> Connection<T> {
                     } else {
                         return Err(invalid("ADB host key was not authorized"));
                     }
+                }
+                Command::Okay | Command::Write | Command::Clse if stale < MAX_STALE => {
+                    // USB buffers can retain trailing stream packets from a prior session.
+                    stale += 1;
                 }
                 _ => return Err(invalid("Expected ADB CNXN or authentication token")),
             }
@@ -110,13 +122,33 @@ impl<T: Transport> Connection<T> {
         let mut payload = vec![0; header.data_length() as usize];
         self.exact(&mut payload).await?;
         let message = Message::from_header_and_payload(header, payload);
-        if !message.check_message_integrity() {
+        let skip_checksum = message.header().data_crc32() == 0
+            && (self.peer_version >= VERSION_SKIP_CHECKSUM
+                || (message.header().command() == Command::Cnxn
+                    && message.header().arg0() >= VERSION_SKIP_CHECKSUM));
+        if !skip_checksum && !message.check_message_integrity() {
             return Err(RustADBError::InvalidIntegrity(
                 message.header().data_crc32(),
                 Header::compute_crc32(message.payload()),
             ));
         }
         Ok(message)
+    }
+
+    async fn receive_for(&mut self, local: u32) -> Result<Message> {
+        for _ in 0..=MAX_STALE {
+            let message = self.receive().await?;
+            if matches!(
+                message.header().command(),
+                Command::Okay | Command::Write | Command::Clse
+            ) && message.header().arg1() != local
+            {
+                // Ignore stale frames from previously closed streams.
+                continue;
+            }
+            return Ok(message);
+        }
+        Err(invalid("Too many stale ADB stream packets"))
     }
 
     async fn send(&mut self, command: Command, arg0: u32, arg1: u32, bytes: &[u8]) -> Result<()> {
@@ -148,7 +180,7 @@ impl<T: Transport> Connection<T> {
         let mut destination = service.as_bytes().to_vec();
         destination.push(0);
         self.send(Command::Open, local, 0, &destination).await?;
-        let response = self.receive().await?;
+        let response = self.receive_for(local).await?;
         if response.header().command() == Command::Clse
             && response.header().arg0() == 0
             && response.header().arg1() == local
@@ -199,8 +231,10 @@ impl<T: Transport> Stream<'_, T> {
     }
 
     async fn receive(&mut self) -> Result<Message> {
-        let message = self.connection.receive().await?;
-        if message.header().arg0() != self.remote || message.header().arg1() != self.local {
+        let message = self.connection.receive_for(self.local).await?;
+        let matches_remote = message.header().arg0() == self.remote
+            || (message.header().command() == Command::Clse && message.header().arg0() == 0);
+        if !matches_remote || message.header().arg1() != self.local {
             return Err(invalid("ADB stream ID mismatch"));
         }
         Ok(message)
@@ -277,7 +311,7 @@ impl<T: Transport> Stream<'_, T> {
             let response = self.receive().await?;
             match response.header().command() {
                 Command::Clse if response.payload().is_empty() => break,
-                Command::Write => {} // A packet may have crossed our close.
+                Command::Write | Command::Okay => {} // A packet may have crossed our close.
                 _ => return Err(invalid("Expected ADB close acknowledgement")),
             }
         }
