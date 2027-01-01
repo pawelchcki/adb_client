@@ -251,6 +251,63 @@ fn malformed_headers_are_rejected_before_payload_allocation() {
 }
 
 #[test]
+fn cnxn_accepts_newer_adb_versions_and_rejects_older_or_zero_payload() {
+    block_on(async {
+        let fake = Fake::new(&[
+            // Stale packets from a previous session before CNXN.
+            message(Command::Clse, 42, 99, &[]),
+            message(Command::Okay, 42, 99, &[]),
+            message(
+                Command::Cnxn,
+                VERSION_SKIP_CHECKSUM,
+                1024 * 1024,
+                b"device::features=shell_v2\0",
+            ),
+        ]);
+        let device = Connection::connect(fake, key()).await.unwrap();
+        assert_eq!(device.max_payload, MAX_PAYLOAD);
+
+        for (version, maxdata) in [(VERSION - 1, 4096), (VERSION_SKIP_CHECKSUM, 0)] {
+            let fake = Fake::new(&[message(Command::Cnxn, version, maxdata, b"device::\0")]);
+            assert!(Connection::connect(fake, key()).await.is_err());
+        }
+    });
+}
+
+#[test]
+fn tolerates_zero_checksum_on_v1_stale_stream_frames_legacy_close_and_crossed_okay() {
+    fn zero_crc(command: Command, a: u32, b: u32, data: &[u8]) -> Message {
+        let mut raw = message(command, a, b, data).header().as_bytes();
+        raw[16..20].copy_from_slice(&0u32.to_le_bytes());
+        Message::from_header_and_payload(Header::decode(&raw).unwrap(), data.to_vec())
+    }
+
+    block_on(async {
+        let fake = Fake::new(&[
+            zero_crc(Command::Cnxn, VERSION_SKIP_CHECKSUM, 4096, b"device::\0"),
+            // Stale close from a prior session before OPEN response.
+            message(Command::Clse, 99, 77, &[]),
+            message(Command::Okay, 7, 1, &[]),
+            // Stale write for an older stream interleaved before our data.
+            message(Command::Write, 99, 77, b"stale"),
+            zero_crc(Command::Write, 7, 1, b"ok"),
+            // Legacy close with arg0 == 0.
+            message(Command::Clse, 0, 1, &[]),
+            // Second stream: crossed OKAY while closing.
+            message(Command::Okay, 8, 2, &[]),
+            message(Command::Okay, 8, 2, &[]),
+            message(Command::Clse, 0, 2, &[]),
+        ]);
+        let mut device = Connection::connect(fake, key()).await.unwrap();
+        let mut first = device.open("shell:id").await.unwrap();
+        assert_eq!(first.read().await.unwrap(), Some(b"ok".to_vec()));
+        assert!(first.read().await.unwrap().is_none());
+        drop(first);
+        device.open("sync:").await.unwrap().close().await.unwrap();
+    });
+}
+
+#[test]
 fn rejected_auth_bad_stream_ids_and_dropped_streams_cannot_be_reused() {
     block_on(async {
         let fake = Fake::new(&[message(Command::Auth, AUTH_SIGNATURE, 0, &[0; 20])]);
